@@ -223,8 +223,14 @@ func quitSelectedApp() {
 }
 
 /// Cmd+W: closes only the selected window, by pressing its red close button.
+/// If it is the app's last window, the app is quit instead.
 func closeSelectedWindow() {
     guard selectedIndex < listItems.count, let window = listItems[selectedIndex].window else { return }
+
+    let appPID = listItems[selectedIndex].app.processIdentifier
+    let windowCount = listItems.filter { $0.app.processIdentifier == appPID && $0.window != nil }.count
+    if windowCount == 1 { quitSelectedApp(); return }
+
     if let closeButton: AXUIElement = accessibilityAttribute(window, kAXCloseButtonAttribute) {
         AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
     }
