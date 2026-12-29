@@ -22,7 +22,13 @@ struct WindowItem {
     let window: AXUIElement?    // nil when the app has no windows (e.g. Finder with none open)
     let title: String           // the window title, empty if unknown
     let isMinimized: Bool
+    var windowID: CGWindowID = 0   // system window number, 0 if unknown
 }
+
+/// Private but long-stable Accessibility call that returns the system window number
+/// of a window element. Lets us match Accessibility windows to CGWindowList entries.
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
 
 // Global state. It is global because the event tap callback below is a plain
 // C-style function and cannot capture variables.
@@ -37,6 +43,10 @@ var selectedIndex = 0
 var isPanelVisible = false
 /// The keyboard event tap. Kept so we can switch it back on if macOS disables it.
 var eventTap: CFMachPort?
+
+/// Window numbers of windows we switched to, most recent first. Only used to order
+/// minimized windows, which have no position in the on-screen stacking order.
+var recentlyUsedWindowIDs: [CGWindowID] = []
 
 /// Moves an app to the front of the "recently used" order.
 func markAsRecentlyUsed(_ pid: pid_t) {
@@ -78,14 +88,38 @@ func buildWindowItems() -> [WindowItem] {
 
             let title: String = accessibilityAttribute(window, kAXTitleAttribute) ?? ""
             let isMinimized: Bool = accessibilityAttribute(window, kAXMinimizedAttribute) ?? false
-            windowItems.append(WindowItem(app: app, window: window, title: title, isMinimized: isMinimized))
+            var windowID: CGWindowID = 0
+            _ = _AXUIElementGetWindow(window, &windowID)
+            windowItems.append(WindowItem(app: app, window: window, title: title, isMinimized: isMinimized, windowID: windowID))
             appHasListedWindow = true
         }
 
         // An app with no windows still gets a row, so you can switch to it.
         if !appHasListedWindow { windowItems.append(WindowItem(app: app, window: nil, title: "", isMinimized: false)) }
     }
-    return windowItems
+
+    // Order the rows by when each window was last used, across all apps:
+    //   0. visible windows, in on-screen stacking order (front first)
+    //   1. minimized windows, most recently switched-to first
+    //   2. windows on other Spaces, by app recency
+    //   3. apps with no windows, by app recency
+    // The original index breaks ties, which keeps the app recency order.
+    let onScreenInfo = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    let stackingOrder: [CGWindowID] = onScreenInfo.compactMap { info in
+        guard (info[kCGWindowLayer as String] as? Int) == 0 else { return nil }
+        return (info[kCGWindowNumber as String] as? Int).map { CGWindowID($0) }
+    }
+    let sortKey = { (item: WindowItem) -> (Int, Int) in
+        if item.window == nil { return (3, 0) }
+        if item.isMinimized { return (1, recentlyUsedWindowIDs.firstIndex(of: item.windowID) ?? Int.max) }
+        if let position = stackingOrder.firstIndex(of: item.windowID) { return (0, position) }
+        return (2, 0)
+    }
+    return windowItems.enumerated().sorted { a, b in
+        let (keyA, keyB) = (sortKey(a.element), sortKey(b.element))
+        if keyA != keyB { return keyA < keyB }
+        return a.offset < b.offset
+    }.map { $0.element }
 }
 
 /// Brings a window to the front, restoring it first if it was minimized.
@@ -250,7 +284,14 @@ func refreshPanelAfterRemoval() {
 func commitSelection() {
     let chosenItem = selectedIndex < listItems.count ? listItems[selectedIndex] : nil
     hidePanel()
-    if let chosenItem { activate(chosenItem); markAsRecentlyUsed(chosenItem.app.processIdentifier) }
+    if let chosenItem {
+        activate(chosenItem)
+        markAsRecentlyUsed(chosenItem.app.processIdentifier)
+        if chosenItem.windowID != 0 {
+            recentlyUsedWindowIDs.removeAll { $0 == chosenItem.windowID }
+            recentlyUsedWindowIDs.insert(chosenItem.windowID, at: 0)
+        }
+    }
 }
 
 // MARK: - Event tap
